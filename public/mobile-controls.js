@@ -34,11 +34,12 @@ function taskControlState(){
  return {running,canContinue:!running&&status==='interrupted'};
 }
 function updateTaskControls(){
- const {running,canContinue}=taskControlState(),primary=$('send');
+ const {running,canContinue}=taskControlState(),primary=$('send'),resume=$('continueTask');
  const disabled=taskControlBusy||sending||opening||!remoteChatReady();
  $('stop').hidden=!running;$('stop').disabled=disabled;
- primary.type=canContinue?'button':'submit';primary.disabled=disabled;
- primary.textContent=sending?'确认中…':canContinue?(taskControlBusy?'继续中…':'继续'):'发送';
+ resume.hidden=!canContinue;resume.disabled=disabled;
+ resume.textContent=canContinue&&taskControlBusy?'继续中…':'继续';
+ primary.disabled=disabled;primary.textContent=sending?'确认中…':'发送';
 }
 async function pauseTask(){
  if(!selected||$('stop').disabled||!taskControlState().running)return;
@@ -57,7 +58,7 @@ async function pauseTask(){
      liveActivity.set(id,{running:false,turnId:activeId,turnStatus:'interrupted'});
      if(latest?.id===activeId)latest.status='interrupted';
      selected.status={type:'idle'};turnId=null;
-     $('turnState').textContent='已暂停，可点击继续接着处理';
+    $('turnState').textContent='已暂停';
     }
    }else if(!live?.turnId||live.turnId===activeId){
     liveActivity.set(id,{running:false,turnId:activeId,turnStatus:live?.turnStatus});
@@ -69,7 +70,7 @@ async function pauseTask(){
  }
 }
 async function continueTask(){
- if(!selected||$('send').disabled||!taskControlState().canContinue)return;
+ if(!selected||$('continueTask').disabled||!taskControlState().canContinue)return;
  const id=selected.id;
  taskControlBusy=true;clearError();updateTaskControls();
  const text='请继续当前会话中尚未完成的任务，从刚才暂停或中断的位置接着处理。先检查已有进度，避免重复已完成的操作；如果任务已经完成，请说明结果。';
@@ -77,9 +78,7 @@ async function continueTask(){
  catch(e){if(!e.pendingOperation)error(e)}
  finally{taskControlBusy=false;refreshOperationControls()}
 }
-$('send').onclick=event=>{
- if($('send').type==='button'){event.preventDefault();continueTask()}
-};
+$('continueTask').onclick=continueTask;
 
 // VisualViewport covers iOS/Android browsers whose keyboard overlays the layout viewport.
 let viewportFrame=0,followKeyboardToLatest=false;

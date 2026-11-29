@@ -41,6 +41,27 @@ async function run() {
       const goalWrites = [];
       let goal = { objective: 'Original fixture objective', status: 'paused' };
       let showApprovalRequests = false;
+      let networkAvailable = true, session = thread;
+      if (width === 390) {
+        session = { ...thread, turns: [] };
+        await page.addInitScript(() => {
+          // The transport can keep reporting OPEN after the network stops responding.
+          window.fixtureStreams = [];
+          window.EventSource = class {
+            static OPEN = 1;
+            readyState = 0;
+            constructor(url) {
+              window.fixtureStreams.push(this);
+              fetch(url).then(() => {
+                if (this.readyState === 2) return;
+                this.readyState = 1;
+                this.onopen?.();
+              }).catch(() => this.onerror?.());
+            }
+            close() { this.readyState = 2; }
+          };
+        });
+      }
       page.on('pageerror', error => errors.push(error.message));
       await page.route('**/*', async route => {
         const request = route.request();
@@ -53,7 +74,9 @@ async function run() {
           case '/mobile-api/diagnostics': return route.fulfill({ json: { schemaVersion: 1,
             current: { at: new Date().toISOString(), code: 'READY', ready: true, gateway: true }, recent: [] } });
           case '/mobile-api/events': return route.fulfill({ contentType: 'text/event-stream', body: ': connected\n\n' });
-          case '/mobile-api/health': return route.fulfill({ json: { schemaVersion: 1, ready: true, code: 'READY' } });
+          case '/mobile-api/health': return networkAvailable
+            ? route.fulfill({ json: { schemaVersion: 1, ready: true, code: 'READY' } })
+            : route.abort('internetdisconnected');
           case '/mobile-api/workspaces': return route.fulfill({ json: { projects: [], assignments: {} } });
           case '/mobile-api/thread-state': return route.fulfill({ json: { unreadIds: [], threads,
             threadAutomations: { [thread.id]: { active: 1, paused: 2 } } } });
@@ -61,7 +84,7 @@ async function run() {
           case '/mobile-api/desktop-rpc': {
             const { method, params } = request.postDataJSON();
             if (method === 'thread/list') return route.fulfill({ json: { data: recentThreads } });
-            if (method === 'phone/thread/snapshot') return route.fulfill({ json: { thread } });
+            if (method === 'phone/thread/snapshot') return route.fulfill({ json: { thread: session } });
             if (method === 'thread/goal/get') {
               return route.fulfill({ json: { goal: params.threadId === thread.id ? goal : null } });
             }
@@ -111,6 +134,28 @@ async function run() {
       await page.getByRole('menuitem', { name: '重命名', exact: true }).waitFor();
       await page.keyboard.press('Escape');
       await page.getByText(thread.name, { exact: true }).click();
+      if (width === 390) {
+        await page.locator('#empty').waitFor();
+        await page.waitForFunction(() => window.fixtureStreams.at(-1)?.readyState === EventSource.OPEN);
+        await page.locator('#prompt').fill('Draft kept while reconnecting');
+        const original = await page.evaluate(() => {
+          window.fixtureOriginalStream = window.fixtureStreams.at(-1);
+          return window.fixtureStreams.length;
+        });
+        networkAvailable = false;
+        await page.locator('#state[data-retrying]').filter({ hasText: '重连中' }).waitFor({ timeout: 9000 });
+        assert.equal(await page.locator('#state').evaluate(el => getComputedStyle(el, '::before').animationName), 'connection-spin');
+        assert.equal(await page.locator('#send').isDisabled(), true);
+        if (screenshots) await page.screenshot({ path: join(screenshots, 'companion-reconnecting-390.png') });
+        session = thread;
+        networkAvailable = true;
+        await page.getByText('Example history', { exact: true }).waitFor();
+        await page.waitForFunction(count => window.fixtureStreams.length > count
+          && window.fixtureOriginalStream.readyState === 2
+          && document.querySelector('#state').textContent === '可聊天', original);
+        assert.equal(await page.locator('#prompt').inputValue(), 'Draft kept while reconnecting');
+        assert.equal(sends.length, 0);
+      }
       await page.getByText('Example history', { exact: true }).waitFor();
       await page.locator('#goalQuickToggle[aria-label="继续目标"]').waitFor();
       await page.locator('#prompt').fill('Keep this draft');
@@ -165,6 +210,28 @@ async function run() {
       await page.waitForFunction(() => document.querySelector('#prompt').value === '');
       assert.equal(sends.length, 1);
       assert.deepEqual(sends[0].params, { threadId: thread.id, text: 'Example message' });
+      if (width === 390) {
+        session = { ...thread, turns: thread.turns.map(turn => ({ ...turn, status: 'interrupted' })) };
+        await page.evaluate(({ id, turnId }) => {
+          window.fixtureStreams.at(-1).onmessage({ data: JSON.stringify({
+            type: 'mcp-notification', method: 'turn/completed',
+            params: { threadId: id, turn: { id: turnId, status: 'interrupted' } },
+          }) });
+        }, { id: thread.id, turnId: thread.turns[0].id });
+        await page.locator('#continueTask').waitFor();
+        assert.equal(await page.locator('#send').textContent(), '发送');
+        assert.equal(await page.locator('#send').getAttribute('type'), 'submit');
+        await page.locator('#prompt').fill('New instruction after pause');
+        if (screenshots) await page.screenshot({ path: join(screenshots, 'companion-interrupted-390.png') });
+        await page.locator('#continueTask').click();
+        await page.waitForFunction(() => document.querySelector('#turnState').textContent === '已请求继续任务');
+        assert.equal(await page.locator('#prompt').inputValue(), 'New instruction after pause');
+        assert.equal(sends.length, 2);
+        assert.match(sends[1].params.text, /^请继续当前会话/);
+        await page.locator('#send').click();
+        await page.waitForFunction(() => document.querySelector('#prompt').value === '');
+        assert.deepEqual(sends[2].params, { threadId: thread.id, text: 'New instruction after pause' });
+      }
       showApprovalRequests = true;
       await page.locator('#approvalCount').filter({ hasText: /^待确认 2$/ }).waitFor();
       await page.locator('#approvalLater').click();

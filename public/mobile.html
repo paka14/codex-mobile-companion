@@ -5,6 +5,9 @@ try{document.documentElement.dataset.theme=localStorage.getItem('codex-mobile-th
 </script>
 <style>
 :root{color-scheme:dark;--theme-text:#ffffff;--theme-muted:#d1dce9;--theme-line:#526780;--theme-edge:#7389a8}
+#state[data-retrying]::before{content:'';display:inline-block;width:10px;height:10px;margin-right:4px;vertical-align:-1px;border:1px solid currentColor;border-right-color:transparent;border-radius:50%;animation:connection-spin .75s linear infinite}
+@keyframes connection-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){#state[data-retrying]::before{animation:none}}
 :root[data-installed-app]{background:var(--theme-surface,#161d27);--app-top-inset:env(safe-area-inset-top,0px)}
 [data-installed-app] body{min-height:100vh}
 [data-installed-app] header{padding-top:calc(14px + var(--app-top-inset))}
@@ -173,7 +176,7 @@ html[data-keyboard-open=true] .composer{padding-bottom:6px}.composer textarea{di
 </div></div></div>
 </div></footer>
 </section>
-<section id="chat" hidden><h2 id="chatTitle"></h2><button id="resumeCopy" type="button">复制上下文续聊</button><p id="ownershipNote" style="color:var(--theme-muted,#a5b5c9);font-size:13px">电脑端已打开的聊天会通过应用消息接口发送；“复制上下文续聊”可选。</p><button id="older" type="button" hidden>加载更早消息</button><div id="messages"></div><div id="empty" hidden>在下方发送指令，Codex 将在电脑上执行。</div><form class="composer" id="form"><div id="activity" role="status" aria-live="polite" hidden></div><div id="attachments" hidden></div><div id="addMenu" hidden><button type="button" id="addImage">添加图片</button><button type="button" id="addFile">添加文件</button></div><input id="imagePicker" type="file" accept="image/*" multiple hidden><input id="filePicker" type="file" multiple hidden><textarea id="prompt" aria-label="发送给 Codex 的指令" placeholder="输入要在电脑上执行的任务…" required></textarea><div class="compose-tools"><button id="addAttachment" type="button" aria-label="添加附件" aria-expanded="false">＋</button><button id="permissionsButton" type="button">权限</button><button id="modelButton" type="button">模型</button><span class="tool-spacer"></span><button type="button" id="stop" hidden>暂停</button><button type="submit" class="primary" id="send">发送</button></div><span id="turnState" role="status"></span></form></section><button id="toLatest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button></main>
+<section id="chat" hidden><h2 id="chatTitle"></h2><button id="resumeCopy" type="button">复制上下文续聊</button><p id="ownershipNote" style="color:var(--theme-muted,#a5b5c9);font-size:13px">电脑端已打开的聊天会通过应用消息接口发送；“复制上下文续聊”可选。</p><button id="older" type="button" hidden>加载更早消息</button><div id="messages"></div><div id="empty" hidden>在下方发送指令，Codex 将在电脑上执行。</div><form class="composer" id="form"><div id="activity" role="status" aria-live="polite" hidden></div><div id="attachments" hidden></div><div id="addMenu" hidden><button type="button" id="addImage">添加图片</button><button type="button" id="addFile">添加文件</button></div><input id="imagePicker" type="file" accept="image/*" multiple hidden><input id="filePicker" type="file" multiple hidden><textarea id="prompt" aria-label="发送给 Codex 的指令" placeholder="输入要在电脑上执行的任务…" required></textarea><div class="compose-tools"><button id="addAttachment" type="button" aria-label="添加附件" aria-expanded="false">＋</button><button id="permissionsButton" type="button">权限</button><button id="modelButton" type="button">模型</button><span class="tool-spacer"></span><button type="button" id="stop" hidden>暂停</button><button type="button" id="continueTask" hidden>继续</button><button type="submit" class="primary" id="send">发送</button></div><span id="turnState" role="status"></span></form></section><button id="toLatest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button></main>
 <script>
 'use strict';
 const $=id=>document.getElementById(id),privateAccess=document.documentElement.dataset.mobileAuth==='tailscale';
@@ -266,17 +269,39 @@ async function checkPendingOperations(){
 }
 function pendingReceiptError(){const e=Error('正在确认电脑是否收到，内容已保留，请勿重复发送。');e.pendingOperation=true;return e}
 let remoteConnectionHealth=null,connectionHealthPending=null,connectionHealthTimer,lastConnectionResume=-Infinity;
+let streamRetryTimer,streamOpenTimer,streamFailures=0,realtimeReconnecting=false,staleStream;
 function remoteChatReady(){return remoteConnectionHealth?.ready===true}
 function requireChatReady(){if(!remoteChatReady())throw Error(remoteConnectionHealth?.message||'正在检查电脑连接，请稍后重试；草稿会保留。')}
+function renderConnectionState(){
+ const health=remoteConnectionHealth,code=health?.code,state=$('state');
+ const recovering=['NETWORK_UNAVAILABLE','DESKTOP_CHECK_PENDING'].includes(code);
+ const retrying=privateAccess&&(recovering||(health?.ready&&realtimeReconnecting));
+ const label=!privateAccess||code==='AUTH_REQUIRED'?'身份未连接':!health?'连接中':retrying?'重连中':health.ready?'可聊天':code==='DESKTOP_RESTART_REQUIRED'||code==='DESKTOP_UNAVAILABLE'?'需要电脑端恢复':'聊天暂不可用';
+ if(state.textContent!==label)state.textContent=label;
+ state.toggleAttribute('data-retrying',!!retrying);
+}
+function refreshAfterConnection(){
+ if(document.hidden)return;
+ syncApprovals().catch(error);
+ if(selected)readCurrent(true).catch(error);
+ list().catch(error);
+}
 function applyConnectionHealth(health){
+ const previous=remoteConnectionHealth;
  remoteConnectionHealth=health;
+ if(health.code==='NETWORK_UNAVAILABLE'&&eventStream?.readyState===EventSource.OPEN)staleStream=eventStream;
  window.codexDiagnostics?.record('health',{code:health.code});
- $('state').textContent=health.ready?'可聊天':health.code==='DESKTOP_RESTART_REQUIRED'?'需要电脑端恢复':health.code==='NETWORK_UNAVAILABLE'?'网络未连接':'聊天暂不可用';
+ renderConnectionState();
  $('connectionNotice').hidden=health.ready;
- $('connectionTitle').textContent=health.code==='DESKTOP_RESTART_REQUIRED'?'需要在电脑端恢复连接':'聊天连接暂不可用';
+ $('connectionTitle').textContent=['DESKTOP_RESTART_REQUIRED','DESKTOP_UNAVAILABLE'].includes(health.code)?'需要在电脑端恢复连接':'聊天连接暂不可用';
  $('connectionMessage').textContent=health.message;
  refreshOperationControls();
  if(typeof updateTaskControls==='function')updateTaskControls();
+ if(health.ready&&previous&&!previous.ready){
+  refreshAfterConnection();
+  // Replace a stream that still claimed to be open during a network failure.
+  if(eventStream&&eventStream===staleStream&&!document.hidden)connect(true);
+ }
 }
 function refreshConnectionHealth(restart=false){
  if(!privateAccess)return Promise.resolve();
@@ -308,7 +333,7 @@ function refreshConnectionHealth(restart=false){
   clearTimeout(timeout);
   if(connectionHealthPending!==check)return;
   connectionHealthPending=null;
-  connectionHealthTimer=setTimeout(()=>{if(!document.hidden)refreshConnectionHealth()},remoteChatReady()?10000:2500);
+  connectionHealthTimer=setTimeout(()=>{if(!document.hidden)refreshConnectionHealth()},remoteChatReady()?5000:remoteConnectionHealth?.code==='AUTH_REQUIRED'?10000:1200);
  });return check.promise;
 }
 
@@ -532,13 +557,13 @@ function renderAnswerActions(node,t,turn,text,item){
  }
 }
 function renderThread(t){if(selected?.id===t.id){setChatTitle(t);if(typeof composerSettings!=='undefined')$('modelButton').textContent=composerSettings.get(t.id)?.model||t.model||'模型';}const box=$('messages'),nearBottom=atLatest(),nodes=[];for(const turn of t.turns||[]){const answer=finalAnswer(turn);for(const [index,item] of (turn.items||[]).entries()){const text=contentText(item,t.id),isUser=userMessageText(item,t.id)!==null;if(!text)continue;const formatted=item===answer,work=!isUser&&item.type!=='agentMessage',key=t.id+':'+turn.id+':'+(item.id||index);let node=renderNodes.get(key);if(!node){node=document.createElement(work?'details':'div');node.className='bubble'+(isUser?' user':work?' work':'');const heading=document.createElement(work?'summary':'div');heading.className=work?'':'role';heading.textContent=isUser?'你':work?item.type==='commandExecution'?'执行记录 · 命令':item.type==='fileChange'?'执行记录 · 文件变更':'执行记录 · 工具':'Codex';const body=document.createElement('div');if(work)body.className='work-body';node.append(heading,body);node._body=body;if(work)node.addEventListener('toggle',()=>{if(node.open)node._body.textContent=node._text||'';else node._body.textContent='';updateLatestButton()});renderNodes.set(key,node)}if(item.type==='agentMessage'&&item.questions?.length&&typeof renderAsyncQuestion==='function'){renderAsyncQuestion(node,t,item)}else if(node._text!==text||node._formatted!==formatted){node._text=text;node._formatted=formatted;if(!work||node.open)renderAnswerText(node._body,text,formatted)}if(!isUser&&!work)renderAnswerActions(node,t,turn,item===answer?text:null,item);nodes.push(node)}}let position=box.firstChild;for(const node of nodes){if(node===position)position=position.nextSibling;else box.insertBefore(node,position)}while(position){const next=position.nextSibling;position.remove();position=next}const historicalActive=(t.turns||[]).findLast(x=>x.status==='inProgress');const active=(t.turns?.at(-1)?.status==='inProgress')?historicalActive:null;turnId=active?.id||null;if(!pendingSend(t.id)&&!/发送失败/.test($('turnState').textContent))$('turnState').textContent='';updateActivity(t);$('stop').hidden=!active;if(typeof updateTaskControls==='function')updateTaskControls();refreshOperationControls();$('empty').hidden=box.childElementCount>0;$('older').hidden=!historyCursors.get(t.id);if(nearBottom)goLatest();else updateLatestButton()}
-async function readCurrent(){if(!selected||opening||reading||$('older').disabled||(!turnId&&!selected.turns?.length&&loadedThreads.has(selected.id)))return;reading=true;const id=selected.id;try{const t=await fetchThread(id,selected);threadCache.set(id,t);if(selected?.id===id){clearHistoryError(id);selected=t;renderThread(selected)}}catch(e){if(!/list_turns is not supported yet|no rollout found/i.test(e.message))historyError(id,e)}finally{reading=false}}
+async function readCurrent(force=false){if(!selected||opening||reading||$('older').disabled||(!force&&!turnId&&!selected.turns?.length&&loadedThreads.has(selected.id)))return;reading=true;const id=selected.id;try{const t=await fetchThread(id,selected);threadCache.set(id,t);if(selected?.id===id){clearHistoryError(id);selected=t;renderThread(selected)}}catch(e){if(!/list_turns is not supported yet|no rollout found/i.test(e.message))historyError(id,e)}finally{reading=false}}
 function scheduleRead(delay=2000){if(!refreshTimer)refreshTimer=setTimeout(()=>{refreshTimer=null;readCurrent().catch(error)},Math.max(2000,delay))}
 async function create(){if(createBusy||pendingCreate()){refreshOperationControls();return}requireChatReady();clearError();const cwd=$('cwd').value.trim();if(!cwd)throw Error('请填写电脑上的项目目录');createBusy=true;localStorage.setItem('codex-mobile-cwd',cwd);try{const receipt=await submitOperation('create',{cwd});if(!['succeeded','failed'].includes(receipt.status))error('正在确认电脑是否已创建会话，请勿重复点击；可继续查看其他聊天。');return receipt.result?.thread}finally{createBusy=false;refreshOperationControls()}}
 async function forkCurrent(){if(!selected)return;requireChatReady();clearError();$('resumeCopy').disabled=true;try{const r=await desktopRpc('thread/fork',{threadId:selected.id,cwd:selected.cwd});showChat(r.thread);$('ownershipNote').textContent='已创建带上下文的新聊天，现在可以在手机继续。原聊天保留。'}finally{$('resumeCopy').disabled=false}}
 $('resumeCopy').onclick=()=>forkCurrent().catch(error);
 async function sendToDesktop(id,text,details={}){const result=await submitOperation('send',{threadId:id,text},details);if(result.status==='failed')throw Error(result.error||'电脑未接受消息');if(result.status!=='succeeded')throw pendingReceiptError();desktopThreads.add(id);return result}
-async function send(e){e.preventDefault();if($('send').type==='button')return;clearError();const draft=$('prompt').value.trim();if(selected&&typeof openTypedGoal==='function'&&openTypedGoal(draft))return;const text=typeof attachmentPrompt==='function'?attachmentPrompt(draft):draft;if(!text||!selected||pendingSend(selected.id)||opening)return;const id=selected.id;try{if(typeof saveChatDraft==='function')saveChatDraft(id);await sendToDesktop(id,text,{draft,attachmentPaths:typeof attachmentsFor==='function'?attachmentsFor(id).map(file=>file.path):[]})}catch(e){if(selected?.id===id)$('turnState').textContent=e.pendingOperation?e.message:'发送失败，草稿已保留：'+(e.message||String(e));if(!e.pendingOperation)error(e)}finally{refreshOperationControls()}}
+async function send(e){e.preventDefault();clearError();const draft=$('prompt').value.trim();if(selected&&typeof openTypedGoal==='function'&&openTypedGoal(draft))return;const text=typeof attachmentPrompt==='function'?attachmentPrompt(draft):draft;if(!text||!selected||pendingSend(selected.id)||opening)return;const id=selected.id;try{if(typeof saveChatDraft==='function')saveChatDraft(id);await sendToDesktop(id,text,{draft,attachmentPaths:typeof attachmentsFor==='function'?attachmentsFor(id).map(file=>file.path):[]})}catch(e){if(selected?.id===id)$('turnState').textContent=e.pendingOperation?e.message:'发送失败，草稿已保留：'+(e.message||String(e));if(!e.pendingOperation)error(e)}finally{refreshOperationControls()}}
 async function approvalApi(body){const r=await fetch('/mobile-api/approvals',{method:body?'POST':'GET',headers:{...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,cache:'no-store'});const value=await readJsonResponse(r);if(!r.ok)throw Error(value.error||'审批连接失败（HTTP '+r.status+'）');return value}
 let approvalReading=false;
 async function syncApprovals(){if(approvalReading||!privateAccess)return;approvalReading=true;try{const r=await approvalApi();$('approvalConnection').textContent=r.desktopConnected?'电脑会话审批已连接':'电脑会话审批未连接';const ids=new Set(r.requests.map(x=>String(x.id)));for(const [id,entry] of pendingApprovals)if(!ids.has(id)){entry.card.remove();pendingApprovals.delete(id)}r.requests.forEach(approval);updateApprovals()}finally{approvalReading=false}}
@@ -565,12 +590,23 @@ const details=document.createElement('details');const summary=document.createEle
 function event(value){if(!value||typeof value!=='object')return;if(value.messages)for(const m of value.messages)event(m);if(value.result&&value.result!==value)event(value.result);if(value.type==='mcp-request'&&value.request)syncApprovals().catch(error);if(value.type==='mcp-notification'){recordActivity(value);if(value.method==='phone/approvalsChanged')syncApprovals().catch(error);if(value.method==='error')error(value.params?.error?.message||JSON.stringify(value.params));if(value.params?.threadId===selected?.id||value.method==='turn/completed')scheduleRead(value.method==='turn/completed'?100:600)}}
 function connect(restart=false){
  if(!privateAccess||(!restart&&eventStream))return;
+ clearTimeout(streamRetryTimer);clearTimeout(streamOpenTimer);
  eventStream?.close();
+ staleStream=null;realtimeReconnecting=restart||streamFailures>0;renderConnectionState();
  const stream=new EventSource('/mobile-api/events');eventStream=stream;
- // EventSource handles reconnects; only the health endpoint decides readiness.
- stream.onopen=()=>{if(eventStream!==stream)return;window.codexDiagnostics?.record('socket',{code:'RECONNECTED'});refreshConnectionHealth();syncApprovals().catch(error);if(selected)readCurrent().catch(error);list().catch(error)};
+ const reconnect=()=>{
+  if(eventStream!==stream)return;
+  clearTimeout(streamOpenTimer);stream.close();eventStream=null;
+  realtimeReconnecting=true;renderConnectionState();
+  window.codexDiagnostics?.record('socket',{code:'DISCONNECTED'});
+  if(document.hidden)return;
+  const delay=Math.min(500*2**Math.min(streamFailures++,3),4000);
+  refreshConnectionHealth();streamRetryTimer=setTimeout(()=>{if(!document.hidden)connect()},delay);
+ };
+ streamOpenTimer=setTimeout(reconnect,8000);
+ stream.onopen=()=>{if(eventStream!==stream)return;clearTimeout(streamOpenTimer);streamFailures=0;realtimeReconnecting=false;renderConnectionState();window.codexDiagnostics?.record('socket',{code:'RECONNECTED'});refreshConnectionHealth();refreshAfterConnection()};
  stream.onmessage=e=>{if(eventStream!==stream)return;try{event(JSON.parse(e.data))}catch(err){error(err)}};
- stream.onerror=()=>{if(eventStream===stream){window.codexDiagnostics?.record('socket',{code:'DISCONNECTED'});refreshConnectionHealth()}};
+ stream.onerror=reconnect;
 }
 function resumeConnection(){if(document.hidden||!privateAccess)return;lastConnectionResume=performance.now();refreshConnectionHealth(true);connect(true);checkPendingOperations();if(selected)readCurrent().catch(error)}
 function resumeOnForeground(){
@@ -588,6 +624,7 @@ document.addEventListener('visibilitychange',()=>{
 window.addEventListener('scroll',updateLatestButton,{passive:true});window.addEventListener('resize',updateLatestButton);$('toLatest').onclick=goLatest;$('older').onclick=loadOlder;new ResizeObserver(entries=>{document.documentElement.style.setProperty('--composer-height',$('form').getBoundingClientRect().height+'px');updateLatestButton()}).observe($('form'));$('cwd').value=localStorage.getItem('codex-mobile-cwd')||'';$('back').onclick=()=>{if(typeof saveChatDraft==='function')saveChatDraft();selected=null;if(typeof forgetChat==='function')forgetChat();$('appTitle').textContent='Codex 手机远控';$('appTitle').title='';document.title='Codex 手机远控';++openSequence;opening=false;updateLatestButton();$('home').hidden=false;$('chat').hidden=true;$('back').hidden=true;window.scrollTo({top:0,behavior:'instant'});requestAnimationFrame(()=>{if(!selected)window.scrollTo({top:0,behavior:'instant'})});list().catch(error)};$('new').onclick=()=>create().catch(error);$('refresh').onclick=()=>list().catch(error);$('more').onclick=()=>list(true).catch(error);$('form').onsubmit=send;$('stop').onclick=()=>pauseTask();setInterval(()=>checkPendingOperations(),3000);$('approvalLater').onclick=()=>$('approvalDialog').close();$('approvalCount').onclick=()=>{if(pendingApprovals.size)$('approvalDialog').showModal();else syncApprovals().catch(error)};setInterval(()=>syncApprovals().catch(error),2000);if(!privateAccess)error('请在手机上连接 Tailscale，再重新打开此页面。');else{$('send').disabled=true;$('new').disabled=true;refreshConnectionHealth();connect();}
 
 $('checkConnection').onclick=resumeConnection;
+renderConnectionState();
 </script>
 <dialog id="goalDialog" aria-labelledby="goalTitle">
  <div class="toolbar"><strong id="goalTitle">会话目标</strong><button type="button" id="goalClose" aria-label="关闭" autofocus>×</button></div>
