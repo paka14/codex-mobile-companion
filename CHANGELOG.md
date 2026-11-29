@@ -10,6 +10,8 @@ installer, a stable release, or verified desktop compatibility.
   chat list, and approvals on recovery without resending a draft.
 - Offer separate Continue and Send actions after an interruption so continuing
   the task leaves any unsent draft intact.
+- Resolve the default configuration beside the launcher on Windows PowerShell
+  5.1, including when starting it from another directory.
 
 ## 0.1.0-preview.1
 

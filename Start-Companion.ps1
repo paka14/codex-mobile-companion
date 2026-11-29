@@ -1,10 +1,13 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'companion.config.json'),
+    [string]$ConfigPath,
     [switch]$Check
 )
 $ErrorActionPreference = 'Stop'
+if (!$PSBoundParameters.ContainsKey('ConfigPath')) {
+    $ConfigPath = Join-Path $PSScriptRoot 'companion.config.json'
+}
 . (Join-Path $PSScriptRoot 'windows-launcher.ps1')
 
 $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
